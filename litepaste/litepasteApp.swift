@@ -6,12 +6,16 @@
 //
 
 import SwiftUI
+import AppKit
 
 @main
 struct litepasteApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+    
     var body: some Scene {
-        WindowGroup {
-            ContentView()
+        Settings {
+            SettingsView()
         }
+        .windowResizability(.contentSize)
     }
 }
