@@ -5,23 +5,20 @@
 
 import SwiftUI
 import AppKit
-import Combine
+import UserNotifications
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
-    private var popover: NSPopover!
+    private var clipboardPanel: ClipboardPanelController?
     private var settingsWindow: NSWindow?
+    private var captureController: CaptureOverlayController?
     
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Hide dock icon - menu bar only
         NSApp.setActivationPolicy(.accessory)
-        
         setupStatusBar()
-        setupHotkeys()
-        
-        // Request screen recording permission early
-        ScreenCaptureManager.shared.requestPermissionIfNeeded()
+        _ = ClipboardStore.shared  // Initialize clipboard monitor
+        _ = HotkeyManager.shared   // Initialize hotkey manager
     }
     
     // MARK: - Status Bar
@@ -31,66 +28,115 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         
         if let button = statusItem.button {
             button.image = NSImage(
-                systemSymbolName: "scissors",
+                systemSymbolName: "clipboard",
                 accessibilityDescription: "litepaste"
             )
-            button.action = #selector(togglePopover)
+            button.action = #selector(statusBarButtonClicked(_:))
             button.target = self
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+    }
+    
+    @objc private func statusBarButtonClicked(_ sender: Any?) {
+        guard let event = NSApp.currentEvent else { return }
+        
+        if event.type == .rightMouseUp {
+            let menu = NSMenu()
+            menu.addItem(
+                NSMenuItem(title: "截图标注", action: #selector(startScreenshot), keyEquivalent: "")
+            )
+            menu.addItem(
+                NSMenuItem(title: "剪贴板历史", action: #selector(toggleClipboardPanel), keyEquivalent: "")
+            )
+            menu.addItem(.separator())
+            menu.addItem(
+                NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: ",")
+            )
+            menu.addItem(.separator())
+            menu.addItem(
+                NSMenuItem(title: "退出 litepaste", action: #selector(quitApp), keyEquivalent: "q")
+            )
+            
+            if let button = statusItem.button {
+                let point = NSPoint(x: 0, y: button.bounds.height + 4)
+                menu.popUp(positioning: nil, at: point, in: button)
+            }
+        } else {
+            toggleClipboardPanel()
+        }
+    }
+    
+    // MARK: - Clipboard Panel
+    
+    @objc private func toggleClipboardPanel() {
+        if let panel = clipboardPanel, panel.isVisible {
+            panel.hide()
+        } else {
+            showClipboardPanel()
+        }
+    }
+    
+    private func showClipboardPanel() {
+        if clipboardPanel == nil {
+            clipboardPanel = ClipboardPanelController()
+        }
+        clipboardPanel?.show()
+    }
+    
+    func showClipboardPanelFromHotkey() {
+        showClipboardPanel()
+    }
+    
+    func closeClipboardPanel() {
+        clipboardPanel?.hide()
+    }
+    
+    // MARK: - Screenshot
+    
+    @objc func startScreenshot() {
+        if captureController != nil { return } // Already capturing
+        
+        let controller = CaptureOverlayController()
+        controller.onCaptureComplete = { [weak self] image in
+            self?.handleScreenshotComplete(image)
+            self?.captureController = nil
+        }
+        controller.onCancel = { [weak self] in
+            self?.captureController = nil
+        }
+        self.captureController = controller
+        
+        Task {
+            await controller.show()
+        }
+    }
+    
+    private func handleScreenshotComplete(_ image: NSImage) {
+        // Copy to clipboard
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        
+        if let tiffData = image.tiffRepresentation,
+           let bitmap = NSBitmapImageRep(data: tiffData),
+           let pngData = bitmap.representation(using: .png, properties: [:]) {
+            pb.setData(pngData, forType: .png)
         }
         
-        // Build menu for right-click
-        let menu = NSMenu()
-        menu.addItem(
-            NSMenuItem(title: "截图 (⌘⇧A)", action: #selector(captureScreenshot), keyEquivalent: "")
-        )
-        menu.addItem(
-            NSMenuItem(title: "剪贴板历史 (⌘⇧V)", action: #selector(showClipboardHistory), keyEquivalent: "")
-        )
-        menu.addItem(.separator())
-        menu.addItem(
-            NSMenuItem(title: "设置", action: #selector(openSettings), keyEquivalent: ",")
-        )
-        menu.addItem(.separator())
-        menu.addItem(
-            NSMenuItem(title: "退出", action: #selector(quitApp), keyEquivalent: "q")
-        )
-        statusItem.menu = menu
+        // Show confirmation
+        showScreenshotNotification()
     }
     
-    @objc private func togglePopover() {
-        guard let button = statusItem.button else { return }
+    private func showScreenshotNotification() {
+        let content = UNMutableNotificationContent()
+        content.title = "litepaste"
+        content.body = "截图已复制到剪贴板"
+        content.sound = .default
         
-        if let popover = popover, popover.isShown {
-            popover.performClose(nil)
-        } else {
-            showPopover(relativeTo: button)
-        }
+        let request = UNNotificationRequest(identifier: "screenshot", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request)
     }
     
-    private func showPopover(relativeTo view: NSView) {
-        popover = NSPopover()
-        popover.contentSize = NSSize(width: 320, height: 480)
-        popover.behavior = .transient
-        popover.contentViewController = NSHostingController(
-            rootView: ClipboardHistoryView()
-        )
-        popover.show(relativeTo: view.bounds, of: view, preferredEdge: .minY)
-    }
-    
-    // MARK: - Actions
-    
-    @objc private func captureScreenshot() {
-        ScreenCaptureManager.shared.startCapture()
-    }
-    
-    @objc private func showClipboardHistory() {
-        guard let button = statusItem.button else { return }
-        if let existingPopover = popover, existingPopover.isShown {
-            existingPopover.performClose(nil)
-        } else {
-            showPopover(relativeTo: button)
-        }
-    }
+    // MARK: - Settings
     
     @objc private func openSettings() {
         if let window = settingsWindow {
@@ -100,7 +146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 400),
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 320),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -116,26 +162,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     
     @objc private func quitApp() {
         NSApp.terminate(nil)
-    }
-    
-    // Public helpers for HotkeyManager
-    func showClipboardPanel() {
-        guard let button = statusItem.button else { return }
-        if let existingPopover = popover, existingPopover.isShown {
-            existingPopover.performClose(nil)
-        } else {
-            showPopover(relativeTo: button)
-        }
-    }
-    
-    func closePopover() {
-        popover?.performClose(nil)
-    }
-    
-    // MARK: - Hotkeys
-    
-    private func setupHotkeys() {
-        HotkeyManager.shared.registerScreenshotHotkey()
-        HotkeyManager.shared.registerClipboardHotkey()
     }
 }

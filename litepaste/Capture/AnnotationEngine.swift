@@ -4,503 +4,520 @@
 //
 
 import AppKit
-import Combine
+import Foundation
 
 // MARK: - Annotation Types
 
-enum AnnotationType: String, Codable {
-    case rectangle
-    case circle
-    case line
-    case arrow
-    case freehand
-    case text
-    case highlight
-    case mosaic
-    case sequenceNumber
+enum AnnotationTool: String, CaseIterable {
+    case rectangle    = "矩形"
+    case circle       = "圆形"
+    case line         = "直线"
+    case arrow        = "箭头"
+    case highlight    = "高亮"
+    case pencil       = "画笔"
+    case text         = "文字"
+    case number       = "序号"
+    case mosaic       = "马赛克"
+    
+    var icon: String {
+        switch self {
+        case .rectangle: return "square"
+        case .circle: return "circle"
+        case .line: return "line.diagonal"
+        case .arrow: return "arrow.up.right"
+        case .highlight: return "highlighter"
+        case .pencil: return "pencil"
+        case .text: return "textformat"
+        case .number: return "number.circle"
+        case .mosaic: return "checkerboard.rectangle"
+        }
+    }
 }
 
-// MARK: - Annotation Element Model
+// MARK: - Annotation Element
 
-struct AnnotationElement: Identifiable, Codable {
+struct AnnotationElement: Identifiable {
     let id: UUID
-    var type: AnnotationType
-    var startPoint: CGPoint
-    var endPoint: CGPoint
-    var colorRed: CGFloat
-    var colorGreen: CGFloat
-    var colorBlue: CGFloat
-    var colorAlpha: CGFloat
+    var tool: AnnotationTool
+    var rect: CGRect          // bounding box
+    var points: [CGPoint]     // for pencil/line
+    var color: CodableColor
     var lineWidth: CGFloat
-    var fontSize: CGFloat
-    var text: String
-    var sequenceNumber: Int
-    
-    var color: NSColor {
-        NSColor(red: colorRed, green: colorGreen, blue: colorBlue, alpha: colorAlpha)
-    }
+    var text: String          // for text annotation
+    var fontSize: CGFloat     // for text
+    var number: Int           // for number annotation
+    var filled: Bool          // for highlight
     
     init(
-        type: AnnotationType,
-        startPoint: CGPoint,
-        endPoint: CGPoint,
-        color: NSColor,
+        id: UUID = UUID(),
+        tool: AnnotationTool,
+        rect: CGRect = .zero,
+        points: [CGPoint] = [],
+        color: CodableColor = CodableColor(color: .systemRed),
         lineWidth: CGFloat = 3,
-        fontSize: CGFloat = 18,
         text: String = "",
-        sequenceNumber: Int = 0
+        fontSize: CGFloat = 20,
+        number: Int = 0,
+        filled: Bool = false
     ) {
-        self.id = UUID()
-        self.type = type
-        self.startPoint = startPoint
-        self.endPoint = endPoint
-        self.colorRed = color.redComponent
-        self.colorGreen = color.greenComponent
-        self.colorBlue = color.blueComponent
-        self.colorAlpha = color.alphaComponent
+        self.id = id
+        self.tool = tool
+        self.rect = rect
+        self.points = points
+        self.color = color
         self.lineWidth = lineWidth
-        self.fontSize = fontSize
         self.text = text
-        self.sequenceNumber = sequenceNumber
+        self.fontSize = fontSize
+        self.number = number
+        self.filled = filled
+    }
+}
+
+// MARK: - Codable Color Wrapper
+
+struct CodableColor: Codable {
+    var red: Double
+    var green: Double
+    var blue: Double
+    var alpha: Double
+    
+    init(color: NSColor) {
+        let rgb = color.usingColorSpace(.sRGB) ?? color
+        self.red = Double(rgb.redComponent)
+        self.green = Double(rgb.greenComponent)
+        self.blue = Double(rgb.blueComponent)
+        self.alpha = Double(rgb.alphaComponent)
     }
     
-    var rect: NSRect {
-        let x = min(startPoint.x, endPoint.x)
-        let y = min(startPoint.y, endPoint.y)
-        let w = abs(endPoint.x - startPoint.x)
-        let h = abs(endPoint.y - startPoint.y)
-        return NSRect(x: x, y: y, width: w, height: h)
+    init(red: Double, green: Double, blue: Double, alpha: Double) {
+        self.red = red
+        self.green = green
+        self.blue = blue
+        self.alpha = alpha
+    }
+    
+    var nsColor: NSColor {
+        NSColor(red: CGFloat(red), green: CGFloat(green), blue: CGFloat(blue), alpha: CGFloat(alpha))
     }
 }
 
 // MARK: - Annotation Engine
 
 @MainActor
-final class AnnotationEngine: NSObject, ObservableObject {
-    weak var view: NSView?
+final class AnnotationEngine: ObservableObject {
     
-    private(set) var elements: [AnnotationElement] = []
+    @Published var elements: [AnnotationElement] = []
+    @Published var currentTool: AnnotationTool = .rectangle
+    @Published var currentColor: NSColor = .systemRed
+    @Published var currentLineWidth: CGFloat = 3
+    @Published var currentFontSize: CGFloat = 20
+    @Published var numberCounter: Int = 1
+    
+    // Undo/Redo stacks
     private var undoStack: [[AnnotationElement]] = []
     private var redoStack: [[AnnotationElement]] = []
     
-    private var currentTool: AnnotationType = .rectangle
-    private var currentColor: NSColor = .red
-    private var currentLineWidth: CGFloat = 3
-    private var currentFontSize: CGFloat = 18
-    private var sequenceCounter: Int = 0
+    // Drawing state
+    var isDrawing: Bool = false
+    var drawingElement: AnnotationElement?
+    private var pencilPoints: [CGPoint] = []
     
-    private var isDrawing = false
-    private var currentElement: AnnotationElement?
-    private var selectedElementID: UUID?
+    // MARK: - Element Management
     
-    // Freehand
-    private var freehandPoints: [CGPoint] = []
-    
-    // Saved state for reuse
-    private static var savedElements: [AnnotationElement] = []
-    private static var savedSequenceCounter: Int = 0
-    
-    override init() {
-        self.currentColor = AppSettings.shared.currentAnnotationColor
-        self.currentLineWidth = AppSettings.shared.lineWidth
-        self.currentFontSize = AppSettings.shared.fontSize
-        
-        // Restore saved annotations
-        self.elements = Self.savedElements
-        self.sequenceCounter = Self.savedSequenceCounter
-        
-        super.init()
-    }
-    
-    // MARK: - Tool Selection
-    
-    func selectTool(_ type: AnnotationType) {
-        currentTool = type
-        selectedElementID = nil
-    }
-    
-    func setColor(_ color: NSColor) {
-        currentColor = color
-    }
-    
-    func setLineWidth(_ width: CGFloat) {
-        currentLineWidth = width
-    }
-    
-    func setFontSize(_ size: CGFloat) {
-        currentFontSize = size
-    }
-    
-    // MARK: - Drawing
-    
-    func mouseDown(at point: CGPoint, with event: NSEvent) {
-        saveState()
+    func beginDrawing(at point: CGPoint) {
+        isDrawing = true
         
         switch currentTool {
-        case .freehand:
-            isDrawing = true
-            freehandPoints = [point]
-            
-        case .text:
-            showTextInput(at: point)
-            
-        case .sequenceNumber:
-            sequenceCounter += 1
-            let element = AnnotationElement(
-                type: .sequenceNumber,
-                startPoint: point,
-                endPoint: point,
-                color: currentColor,
-                lineWidth: currentLineWidth,
-                fontSize: currentFontSize,
-                text: "\(sequenceCounter)",
-                sequenceNumber: sequenceCounter
+        case .pencil:
+            pencilPoints = [point]
+            drawingElement = AnnotationElement(
+                tool: .pencil,
+                points: pencilPoints,
+                color: CodableColor(color: currentColor),
+                lineWidth: currentLineWidth
             )
-            elements.append(element)
-            view?.needsDisplay = true
-            
-        default:
-            isDrawing = true
-            currentElement = AnnotationElement(
-                type: currentTool,
-                startPoint: point,
-                endPoint: point,
-                color: currentColor,
-                lineWidth: currentLineWidth,
+        case .text:
+            // Text tool: create element immediately and prompt for input
+            let element = AnnotationElement(
+                tool: .text,
+                rect: CGRect(origin: point, size: CGSize(width: 200, height: 30)),
+                color: CodableColor(color: currentColor),
                 fontSize: currentFontSize
+            )
+            pushUndo()
+            elements.append(element)
+            isDrawing = false
+        case .number:
+            let element = AnnotationElement(
+                tool: .number,
+                rect: CGRect(origin: point, size: CGSize(width: 30, height: 30)),
+                color: CodableColor(color: currentColor),
+                lineWidth: currentLineWidth,
+                number: numberCounter
+            )
+            pushUndo()
+            elements.append(element)
+            numberCounter += 1
+            isDrawing = false
+        default:
+            drawingElement = AnnotationElement(
+                tool: currentTool,
+                rect: CGRect(origin: point, size: .zero),
+                color: CodableColor(color: currentColor),
+                lineWidth: currentLineWidth,
+                filled: currentTool == .highlight
             )
         }
     }
     
-    func mouseDragged(at point: CGPoint, with event: NSEvent) {
+    func continueDrawing(to point: CGPoint) {
         guard isDrawing else { return }
         
         switch currentTool {
-        case .freehand:
-            freehandPoints.append(point)
-            
+        case .pencil:
+            pencilPoints.append(point)
+            drawingElement?.points = pencilPoints
         default:
-            currentElement?.endPoint = point
+            if var element = drawingElement {
+                let origin = element.rect.origin
+                element.rect = CGRect(
+                    x: min(origin.x, point.x),
+                    y: min(origin.y, point.y),
+                    width: abs(point.x - origin.x),
+                    height: abs(point.y - origin.y)
+                )
+                drawingElement = element
+            }
         }
     }
     
-    func mouseUp(at point: CGPoint, with event: NSEvent) {
+    func endDrawing() {
         guard isDrawing else { return }
         isDrawing = false
         
-        switch currentTool {
-        case .freehand:
-            guard freehandPoints.count > 1 else { return }
-            let element = AnnotationElement(
-                type: .freehand,
-                startPoint: freehandPoints.first!,
-                endPoint: freehandPoints.last!,
-                color: currentColor,
-                lineWidth: currentLineWidth
-            )
-            // Store points in a custom way - use startPoint as reference
-            elements.append(element)
-            freehandPoints = []
-            
-        default:
-            if let element = currentElement {
+        if let element = drawingElement {
+            // Only add if the element has meaningful size
+            let minSize: CGFloat = 3
+            if element.rect.width >= minSize || element.rect.height >= minSize || element.tool == .pencil {
+                pushUndo()
                 elements.append(element)
-                currentElement = nil
             }
         }
         
-        view?.needsDisplay = true
+        drawingElement = nil
+        pencilPoints = []
     }
     
-    func mouseMoved(at point: CGPoint) {
-        // Update cursor based on hover
+    func deleteElement(_ id: UUID) {
+        pushUndo()
+        elements.removeAll { $0.id == id }
     }
     
-    func handleKeyEvent(_ event: NSEvent) {
-        // Handle keyboard shortcuts for annotation
-        switch event.keyCode {
-        case 15: // R - Rectangle
-            selectTool(.rectangle)
-        case 31: // O - Circle
-            selectTool(.circle)
-        case 37: // L - Line
-            selectTool(.line)
-        case 0: // A - Arrow
-            selectTool(.arrow)
-        case 17: // T - Text
-            selectTool(.text)
-        case 46: // M - Mosaic
-            selectTool(.mosaic)
-        case 3: // F - Freehand
-            selectTool(.freehand)
-        case 45: // N - Number
-            selectTool(.sequenceNumber)
-        default:
-            break
-        }
+    func clearAll() {
+        pushUndo()
+        elements.removeAll()
+        numberCounter = 1
     }
     
-    // MARK: - Text Input
+    // MARK: - Undo / Redo
     
-    private func showTextInput(at point: CGPoint) {
-        guard let view = view else { return }
-        
-        let textField = NSTextField(frame: NSRect(x: point.x, y: point.y - 20, width: 200, height: 24))
-        textField.font = NSFont.systemFont(ofSize: currentFontSize)
-        textField.textColor = currentColor
-        textField.isBordered = false
-        textField.drawsBackground = false
-        textField.focusRingType = .none
-        textField.stringValue = ""
-        textField.delegate = self
-        textField.tag = 999
-        
-        view.addSubview(textField)
-        view.window?.makeFirstResponder(textField)
-        
-        // Store reference for when editing ends
-        currentElement = AnnotationElement(
-            type: .text,
-            startPoint: point,
-            endPoint: NSPoint(x: point.x + 200, y: point.y + 30),
-            color: currentColor,
-            fontSize: currentFontSize
-        )
-    }
-    
-    // MARK: - Delete
-    
-    func deleteSelected() {
-        if let id = selectedElementID {
-            saveState()
-            elements.removeAll { $0.id == id }
-            selectedElementID = nil
-        } else if let last = elements.last {
-            saveState()
-            elements.removeLast()
-        }
-    }
-    
-    // MARK: - Undo/Redo
-    
-    private func saveState() {
+    private func pushUndo() {
         undoStack.append(elements)
+        if undoStack.count > 50 { undoStack.removeFirst() }
         redoStack.removeAll()
     }
     
     func undo() {
-        guard !undoStack.isEmpty else { return }
+        guard let prev = undoStack.popLast() else { return }
         redoStack.append(elements)
-        elements = undoStack.removeLast()
+        elements = prev
     }
     
     func redo() {
-        guard !redoStack.isEmpty else { return }
+        guard let next = redoStack.popLast() else { return }
         undoStack.append(elements)
-        elements = redoStack.removeLast()
+        elements = next
     }
     
-    // MARK: - Save/Load State
-    
-    func saveAnnotationState() {
-        Self.savedElements = elements
-        Self.savedSequenceCounter = sequenceCounter
-    }
+    var canUndo: Bool { !undoStack.isEmpty }
+    var canRedo: Bool { !redoStack.isEmpty }
     
     // MARK: - Rendering
     
-    func drawAnnotations(in context: CGContext, viewBounds: NSRect) {
+    func renderAnnotations(on image: NSImage) -> NSImage {
+        let size = image.size
+        let result = NSImage(size: size)
+        
+        result.lockFocus()
+        
+        guard let ctx = NSGraphicsContext.current?.cgContext else {
+            result.unlockFocus()
+            return image
+        }
+        
+        // Draw original image
+        image.draw(in: NSRect(origin: .zero, size: size))
+        
+        // Draw all elements
         for element in elements {
-            drawElement(element, in: context)
+            drawElement(element, in: ctx, scale: 1.0)
         }
         
-        // Draw current element being created
-        if let current = currentElement, isDrawing {
-            drawElement(current, in: context)
+        // Draw current drawing element
+        if let drawing = drawingElement {
+            drawElement(drawing, in: ctx, scale: 1.0)
         }
         
-        // Draw freehand in progress
-        if isDrawing && currentTool == .freehand && freehandPoints.count > 1 {
-            drawFreehand(points: freehandPoints, color: currentColor, lineWidth: currentLineWidth, in: context)
-        }
+        result.unlockFocus()
+        return result
     }
     
-    private func drawElement(_ element: AnnotationElement, in context: CGContext) {
-        context.saveGState()
+    func drawElement(_ element: AnnotationElement, in ctx: CGContext, scale: CGFloat = 1.0) {
+        let rect = element.rect
+        let color = element.color.nsColor
         
-        let color = element.color
-        context.setStrokeColor(color.cgColor)
-        context.setFillColor(color.withAlphaComponent(0.2).cgColor)
-        context.setLineWidth(element.lineWidth)
-        context.setLineCap(.round)
-        context.setLineJoin(.round)
+        ctx.saveGState()
         
-        switch element.type {
+        switch element.tool {
         case .rectangle:
-            context.stroke(element.rect)
+            ctx.setStrokeColor(color.cgColor)
+            ctx.setLineWidth(element.lineWidth * scale)
+            ctx.stroke(rect)
             
         case .circle:
-            context.strokeEllipse(in: element.rect)
+            ctx.setStrokeColor(color.cgColor)
+            ctx.setLineWidth(element.lineWidth * scale)
+            ctx.strokeEllipse(in: rect)
             
         case .line:
-            context.move(to: element.startPoint)
-            context.addLine(to: element.endPoint)
-            context.strokePath()
+            if element.points.count >= 2 {
+                ctx.setStrokeColor(color.cgColor)
+                ctx.setLineWidth(element.lineWidth * scale)
+                ctx.move(to: element.points[0])
+                ctx.addLine(to: element.points[1])
+                ctx.strokePath()
+            } else {
+                // Draw from rect corners
+                ctx.setStrokeColor(color.cgColor)
+                ctx.setLineWidth(element.lineWidth * scale)
+                ctx.move(to: CGPoint(x: rect.minX, y: rect.minY))
+                ctx.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+                ctx.strokePath()
+            }
             
         case .arrow:
-            drawArrow(from: element.startPoint, to: element.endPoint, color: color, lineWidth: element.lineWidth, in: context)
-            
-        case .freehand:
-            // For stored freehand, draw a line between start and end
-            context.setStrokeColor(color.cgColor)
-            context.setLineWidth(element.lineWidth)
-            context.move(to: element.startPoint)
-            context.addLine(to: element.endPoint)
-            context.strokePath()
-            
-        case .text:
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: element.fontSize),
-                .foregroundColor: color,
-            ]
-            let text = element.text.isEmpty ? "文字" : element.text
-            (text as NSString).draw(
-                at: NSPoint(x: element.startPoint.x, y: element.startPoint.y - element.fontSize),
-                withAttributes: attrs
-            )
+            drawArrow(from: CGPoint(x: rect.minX, y: rect.maxY),
+                      to: CGPoint(x: rect.maxX, y: rect.minY),
+                      color: color,
+                      lineWidth: element.lineWidth * scale,
+                      in: ctx)
             
         case .highlight:
-            context.setFillColor(color.withAlphaComponent(0.3).cgColor)
-            context.fill(element.rect)
+            ctx.setFillColor(color.withAlphaComponent(0.35).cgColor)
+            ctx.fill(rect)
             
-        case .mosaic:
-            drawMosaic(in: element.rect, in: context)
+        case .pencil:
+            guard element.points.count > 1 else { break }
+            ctx.setStrokeColor(color.cgColor)
+            ctx.setLineWidth(element.lineWidth * scale)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+            ctx.move(to: element.points[0])
+            for i in 1..<element.points.count {
+                ctx.addLine(to: element.points[i])
+            }
+            ctx.strokePath()
             
-        case .sequenceNumber:
-            // Draw circle background
-            let circleRect = NSRect(
-                x: element.startPoint.x - element.fontSize / 2,
-                y: element.startPoint.y - element.fontSize / 2,
-                width: element.fontSize,
-                height: element.fontSize
-            )
-            context.setFillColor(color.cgColor)
-            context.fillEllipse(in: circleRect)
+        case .text:
+            let font = NSFont.systemFont(ofSize: element.fontSize * scale, weight: .semibold)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: color,
+                .strokeColor: NSColor.black,
+                .strokeWidth: -2,
+            ]
+            let str = NSAttributedString(string: element.text.isEmpty ? "文字" : element.text, attributes: attrs)
+            str.draw(at: rect.origin)
             
-            // Draw number
-            let numAttrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.boldSystemFont(ofSize: element.fontSize * 0.6),
+        case .number:
+            let circleRadius: CGFloat = 14 * scale
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            
+            // Filled circle
+            ctx.setFillColor(color.cgColor)
+            ctx.fillEllipse(in: CGRect(
+                x: center.x - circleRadius,
+                y: center.y - circleRadius,
+                width: circleRadius * 2,
+                height: circleRadius * 2
+            ))
+            
+            // Number text
+            let font = NSFont.systemFont(ofSize: 16 * scale, weight: .bold)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
                 .foregroundColor: NSColor.white,
             ]
-            let numStr = "\(element.sequenceNumber)"
-            let numSize = (numStr as NSString).size(withAttributes: numAttrs)
-            (numStr as NSString).draw(
-                at: NSPoint(
-                    x: element.startPoint.x - numSize.width / 2,
-                    y: element.startPoint.y - numSize.height / 2
-                ),
-                withAttributes: numAttrs
+            let str = NSAttributedString(string: "\(element.number)", attributes: attrs)
+            let strSize = str.size()
+            let textOrigin = CGPoint(
+                x: center.x - strSize.width / 2,
+                y: center.y - strSize.height / 2
             )
+            str.draw(at: textOrigin)
+            
+        case .mosaic:
+            // Mosaic/pixelation effect
+            applyMosaic(in: rect, in: ctx)
         }
         
-        context.restoreGState()
+        ctx.restoreGState()
     }
     
-    private func drawArrow(
-        from start: CGPoint,
-        to end: CGPoint,
-        color: NSColor,
-        lineWidth: CGFloat,
-        in context: CGContext
-    ) {
-        context.setStrokeColor(color.cgColor)
-        context.setLineWidth(lineWidth)
+    // MARK: - Arrow Drawing
+    
+    private func drawArrow(from start: CGPoint, to end: CGPoint, color: NSColor, lineWidth: CGFloat, in ctx: CGContext) {
+        ctx.setStrokeColor(color.cgColor)
+        ctx.setFillColor(color.cgColor)
+        ctx.setLineWidth(lineWidth)
+        ctx.setLineCap(.round)
         
-        // Main line
-        context.move(to: start)
-        context.addLine(to: end)
-        context.strokePath()
+        // Shaft
+        ctx.move(to: start)
+        ctx.addLine(to: end)
+        ctx.strokePath()
         
         // Arrowhead
-        let arrowLength: CGFloat = max(lineWidth * 4, 12)
-        let arrowAngle: CGFloat = .pi / 6
-        
-        let dx = end.x - start.x
-        let dy = end.y - start.y
-        let angle = atan2(dy, dx)
+        let headLength: CGFloat = max(lineWidth * 4, 12)
+        let angle = atan2(end.y - start.y, end.x - start.x)
         
         let p1 = CGPoint(
-            x: end.x - arrowLength * cos(angle - arrowAngle),
-            y: end.y - arrowLength * sin(angle - arrowAngle)
+            x: end.x - headLength * cos(angle - .pi / 6),
+            y: end.y - headLength * sin(angle - .pi / 6)
         )
         let p2 = CGPoint(
-            x: end.x - arrowLength * cos(angle + arrowAngle),
-            y: end.y - arrowLength * sin(angle + arrowAngle)
+            x: end.x - headLength * cos(angle + .pi / 6),
+            y: end.y - headLength * sin(angle + .pi / 6)
         )
         
-        context.move(to: end)
-        context.addLine(to: p1)
-        context.move(to: end)
-        context.addLine(to: p2)
-        context.strokePath()
+        ctx.move(to: end)
+        ctx.addLine(to: p1)
+        ctx.move(to: end)
+        ctx.addLine(to: p2)
+        ctx.strokePath()
     }
     
-    private func drawFreehand(
-        points: [CGPoint],
-        color: NSColor,
-        lineWidth: CGFloat,
-        in context: CGContext
-    ) {
-        guard points.count > 1 else { return }
-        
-        context.setStrokeColor(color.cgColor)
-        context.setLineWidth(lineWidth)
-        context.setLineCap(.round)
-        context.setLineJoin(.round)
-        
-        context.move(to: points[0])
-        for i in 1..<points.count {
-            context.addLine(to: points[i])
-        }
-        context.strokePath()
-    }
+    // MARK: - Mosaic Effect
     
-    private func drawMosaic(in rect: NSRect, in context: CGContext) {
-        let mosaicSize: CGFloat = 8
-        let cols = Int(rect.width / mosaicSize)
-        let rows = Int(rect.height / mosaicSize)
+    private func applyMosaic(in rect: CGRect, in ctx: CGContext) {
+        let blockSize: CGFloat = 10
+        let cols = Int(ceil(rect.width / blockSize))
+        let rows = Int(ceil(rect.height / blockSize))
         
         for row in 0..<rows {
             for col in 0..<cols {
-                let x = rect.minX + CGFloat(col) * mosaicSize
-                let y = rect.minY + CGFloat(row) * mosaicSize
-                let cellRect = CGRect(x: x, y: y, width: mosaicSize, height: mosaicSize)
+                let blockRect = CGRect(
+                    x: rect.origin.x + CGFloat(col) * blockSize,
+                    y: rect.origin.y + CGFloat(row) * blockSize,
+                    width: min(blockSize, rect.maxX - (rect.origin.x + CGFloat(col) * blockSize)),
+                    height: min(blockSize, rect.maxY - (rect.origin.y + CGFloat(row) * blockSize))
+                )
                 
-                // Random gray shade
-                let gray = CGFloat.random(in: 0.3...0.7)
-                context.setFillColor(CGColor(gray: gray, alpha: 1))
-                context.fill(cellRect)
+                // Sample center pixel color from the context
+                if let pixelColor = samplePixel(at: CGPoint(x: blockRect.midX, y: blockRect.midY), in: ctx) {
+                    ctx.setFillColor(pixelColor.cgColor)
+                    ctx.fill(blockRect)
+                } else {
+                    // Fallback: gray mosaic
+                    let gray = CGFloat.random(in: 0.3...0.7)
+                    ctx.setFillColor(NSColor(white: gray, alpha: 1).cgColor)
+                    ctx.fill(blockRect)
+                }
             }
         }
     }
-}
-
-// MARK: - NSTextFieldDelegate
-
-extension AnnotationEngine: NSTextFieldDelegate {
-    func controlTextDidEndEditing(_ obj: Notification) {
-        guard let textField = obj.object as? NSTextField,
-              textField.tag == 999 else { return }
+    
+    private func samplePixel(at point: CGPoint, in ctx: CGContext) -> NSColor? {
+        guard let cgImage = ctx.makeImage() else { return nil }
         
-        let text = textField.stringValue
-        textField.removeFromSuperview()
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        var pixel: [UInt8] = [0, 0, 0, 0]
         
-        if !text.isEmpty, var element = currentElement {
-            element.text = text
-            saveState()
-            elements.append(element)
-            currentElement = nil
-            view?.needsDisplay = true
+        guard let bitmapCtx = CGContext(
+            data: &pixel,
+            width: 1,
+            height: 1,
+            bitsPerComponent: 8,
+            bytesPerRow: 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        
+        bitmapCtx.draw(cgImage, in: CGRect(x: -point.x, y: -point.y, width: CGFloat(cgImage.width), height: CGFloat(cgImage.height)))
+        
+        return NSColor(red: CGFloat(pixel[0]) / 255,
+                       green: CGFloat(pixel[1]) / 255,
+                       blue: CGFloat(pixel[2]) / 255,
+                       alpha: CGFloat(pixel[3]) / 255)
+    }
+    
+    // MARK: - Serialization
+    
+    func serialize() -> Data? {
+        // Simple JSON encoding of element data
+        let dict = elements.map { el -> [String: Any] in
+            return [
+                "id": el.id.uuidString,
+                "tool": el.tool.rawValue,
+                "rect": ["x": el.rect.origin.x, "y": el.rect.origin.y, "w": el.rect.width, "h": el.rect.height],
+                "points": el.points.map { ["x": $0.x, "y": $0.y] },
+                "color": ["r": el.color.red, "g": el.color.green, "b": el.color.blue, "a": el.color.alpha],
+                "lineWidth": el.lineWidth,
+                "text": el.text,
+                "fontSize": el.fontSize,
+                "number": el.number,
+                "filled": el.filled,
+            ]
+        }
+        return try? JSONSerialization.data(withJSONObject: dict)
+    }
+    
+    func deserialize(from data: Data) {
+        guard let dict = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return }
+        elements = dict.compactMap { d -> AnnotationElement? in
+            guard let toolRaw = d["tool"] as? String,
+                  let tool = AnnotationTool(rawValue: toolRaw),
+                  let idStr = d["id"] as? String,
+                  let id = UUID(uuidString: idStr),
+                  let rectDict = d["rect"] as? [String: CGFloat],
+                  let colorDict = d["color"] as? [String: Double] else { return nil }
+            
+            let rect = CGRect(
+                x: rectDict["x"] ?? 0, y: rectDict["y"] ?? 0,
+                width: rectDict["w"] ?? 0, height: rectDict["h"] ?? 0
+            )
+            
+            let points = (d["points"] as? [[String: CGFloat]])?.map { CGPoint(x: $0["x"] ?? 0, y: $0["y"] ?? 0) } ?? []
+            
+            let color = CodableColor(
+                red: colorDict["r"] ?? 1,
+                green: colorDict["g"] ?? 0,
+                blue: colorDict["b"] ?? 0,
+                alpha: colorDict["a"] ?? 1
+            )
+            
+            return AnnotationElement(
+                id: id,
+                tool: tool,
+                rect: rect,
+                points: points,
+                color: color,
+                lineWidth: d["lineWidth"] as? CGFloat ?? 3,
+                text: d["text"] as? String ?? "",
+                fontSize: d["fontSize"] as? CGFloat ?? 20,
+                number: d["number"] as? Int ?? 0,
+                filled: d["filled"] as? Bool ?? false
+            )
         }
     }
 }

@@ -72,9 +72,9 @@ final class ClipboardStore: ObservableObject {
         guard pb.changeCount != lastChangeCount else { return }
         lastChangeCount = pb.changeCount
         
-        // Read pasteboard content
         guard let types = pb.types else { return }
         
+        // Ignore our own paste events
         if types.contains(.string), let text = pb.string(forType: .string), !text.isEmpty {
             addItem(contentType: .text, text: text, imageData: nil)
         } else if types.contains(.png), let data = pb.data(forType: .png) {
@@ -87,10 +87,12 @@ final class ClipboardStore: ObservableObject {
     }
     
     func addItem(contentType: ClipboardItemType, text: String, imageData: Data?) {
-        // Deduplicate: check hash
         let hash = ClipboardItem.computeHash(text: text, imageData: imageData)
-        if items.first(where: { $0.contentHash == hash }) != nil {
-            // Move to top instead of adding duplicate
+        
+        // Move duplicate to top instead of adding
+        if let existingIndex = items.firstIndex(where: { $0.contentHash == hash }) {
+            let existing = items.remove(at: existingIndex)
+            items.insert(existing, at: 0)
             return
         }
         
@@ -107,8 +109,6 @@ final class ClipboardStore: ObservableObject {
         try? context.save()
         
         items.insert(item, at: 0)
-        
-        // Trim to max count
         trimIfNeeded()
     }
     
@@ -164,14 +164,6 @@ final class ClipboardItem: Identifiable {
         ClipboardItemType(rawValue: contentTypeRaw) ?? .text
     }
     
-    var typeIcon: String {
-        switch contentType {
-        case .text: return "text.alignleft"
-        case .image: return "photo"
-        case .file: return "doc"
-        }
-    }
-    
     var typeName: String {
         switch contentType {
         case .text: return "文本"
@@ -183,6 +175,7 @@ final class ClipboardItem: Identifiable {
     var formattedDate: String {
         let formatter = RelativeDateTimeFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
+        formatter.unitsStyle = .abbreviated
         return formatter.localizedString(for: timestamp, relativeTo: Date())
     }
     
@@ -191,7 +184,8 @@ final class ClipboardItem: Identifiable {
         return NSImage(data: data)
     }
     
-    func paste() {
+    /// Copy content to pasteboard without simulating Cmd+V
+    func copyToPasteboard() {
         let pb = NSPasteboard.general
         pb.clearContents()
         
@@ -205,15 +199,20 @@ final class ClipboardItem: Identifiable {
         case .file:
             pb.setString(textPreview, forType: .fileURL)
         }
+    }
+    
+    /// Copy to pasteboard and simulate Cmd+V paste
+    func paste() {
+        copyToPasteboard()
         
-        // Simulate paste
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             let source = CGEventSource(stateID: .combinedSessionState)
             let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true)
             keyDown?.flags = .maskCommand
             keyDown?.post(tap: .cghidEventTap)
             
             let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false)
+            keyUp?.flags = .maskCommand
             keyUp?.post(tap: .cghidEventTap)
         }
     }
@@ -232,7 +231,6 @@ final class ClipboardItem: Identifiable {
         if let data = imageData {
             combined += data.base64EncodedString()
         }
-        // Simple hash: use prefix for dedup
         let hash = combined.hashValue
         return String(format: "%llx", UInt64(bitPattern: Int64(hash)))
     }

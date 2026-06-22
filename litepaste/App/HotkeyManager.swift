@@ -3,139 +3,121 @@
 //  litepaste
 //
 
-import Carbon
 import AppKit
 import Combine
+import Carbon.HIToolbox
 
-/// Manages global hotkey registration using Carbon Event Manager
+/// Manages global hotkey registration using system hotkey APIs
+@MainActor
 final class HotkeyManager {
     static let shared = HotkeyManager()
+    private static let hotKeySignature = OSType(bitPattern: 0x6C707473)
     
-    private var screenshotHotkeyRef: EventHotKeyRef?
-    private var clipboardHotkeyRef: EventHotKeyRef?
-    private var cancellables = Set<AnyCancellable>()
+    private var localMonitor: Any?
+    private var hotKeyRefs: [EventHotKeyRef] = []
+    private var eventHandlerRef: EventHandlerRef?
     
-    private init() {}
-    
-    // MARK: - Registration
-    
-    func registerScreenshotHotkey() {
-        registerHotkey(
-            keyCode: UInt32(AppSettings.shared.screenshotKeyCode),
-            modifiers: UInt32(AppSettings.shared.screenshotModifiers),
-            id: EventHotKeyID(signature: hotkeySig, id: 1)
-        ) { [weak self] ref in
-            self?.screenshotHotkeyRef = ref
-        }
-    }
-    
-    func registerClipboardHotkey() {
-        registerHotkey(
-            keyCode: UInt32(AppSettings.shared.clipboardKeyCode),
-            modifiers: UInt32(AppSettings.shared.clipboardModifiers),
-            id: EventHotKeyID(signature: hotkeySig, id: 2)
-        ) { [weak self] ref in
-            self?.clipboardHotkeyRef = ref
-        }
+    private init() {
+        registerAll()
     }
     
     func reregisterAll() {
         unregisterAll()
-        registerScreenshotHotkey()
-        registerClipboardHotkey()
+        registerAll()
     }
     
     func unregisterAll() {
-        if let ref = screenshotHotkeyRef {
-            UnregisterEventHotKey(ref)
-            screenshotHotkeyRef = nil
+        if let monitor = localMonitor {
+            NSEvent.removeMonitor(monitor)
+            localMonitor = nil
         }
-        if let ref = clipboardHotkeyRef {
-            UnregisterEventHotKey(ref)
-            clipboardHotkeyRef = nil
+        hotKeyRefs.forEach { UnregisterEventHotKey($0) }
+        hotKeyRefs.removeAll()
+        
+        if let handler = eventHandlerRef {
+            RemoveEventHandler(handler)
+            eventHandlerRef = nil
         }
     }
     
     // MARK: - Private
     
-    private var hotkeySig: FourCharCode {
-        var sig: FourCharCode = 0
-        withUnsafeMutableBytes(of: &sig) { raw in
-            raw[0] = UInt8(ascii: "L")
-            raw[1] = UInt8(ascii: "P")
-            raw[2] = UInt8(ascii: "S")
-            raw[3] = UInt8(ascii: "T")
+    private func registerAll() {
+        let settings = AppSettings.shared
+        registerSystemHotkey(id: 1, keyCode: settings.clipboardKeyCode, modifiers: settings.clipboardModifiers)
+        registerSystemHotkey(id: 2, keyCode: settings.screenshotKeyCode, modifiers: settings.screenshotModifiers)
+        
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { event in
+            if NSApp.keyWindow?.firstResponder is NSTextView {
+                return event
+            }
+            
+            return event
         }
-        return sig
     }
-    
-    private func registerHotkey(
-        keyCode: UInt32,
-        modifiers: UInt32,
-        id: EventHotKeyID,
-        store: @escaping (EventHotKeyRef?) -> Void
-    ) {
-        var gMyHotKeyRef: EventHotKeyRef?
+
+    private func registerSystemHotkey(id: UInt32, keyCode: Int, modifiers: Int) {
+        let carbonMods = carbonModifierFlags(from: NSEvent.ModifierFlags(rawValue: UInt(modifiers)))
+        let hotKeyID = EventHotKeyID(signature: Self.hotKeySignature, id: id)
+        var hotKeyRef: EventHotKeyRef?
         
-        // Install global event handler
-        var eventType = EventTypeSpec(
-            eventClass: OSType(kEventClassKeyboard),
-            eventKind: OSType(kEventHotKeyPressed)
-        )
-        
-        InstallEventHandler(
-            GetApplicationEventTarget(),
-            { (_, eventRef, _) -> OSStatus in
-                guard let eventRef = eventRef else { return -1 }
-                
-                var hotKeyID = EventHotKeyID()
-                let err = GetEventParameter(
-                    eventRef,
-                    EventParamName(kEventParamDirectObject),
-                    EventParamType(typeEventHotKeyID),
-                    nil,
-                    MemoryLayout<EventHotKeyID>.size,
-                    nil,
-                    &hotKeyID
-                )
-                
-                if err == noErr {
-                    DispatchQueue.main.async {
-                        switch hotKeyID.id {
-                        case 1:
-                            ScreenCaptureManager.shared.startCapture()
-                        case 2:
-                            // Show clipboard history
-                            if let appDelegate = NSApp.delegate as? AppDelegate {
-                                appDelegate.showClipboardPanel()
-                            }
-                        default:
-                            break
-                        }
-                    }
-                }
-                
-                return noErr
-            },
-            1,
-            &eventType,
-            nil,
-            nil
-        )
-        
-        let status = RegisterEventHotKey(
-            keyCode,
-            modifiers,
-            id,
-            GetApplicationEventTarget(),
-            0,
-            &gMyHotKeyRef
-        )
-        
-        if status == noErr {
-            store(gMyHotKeyRef)
-        } else {
-            print("[Hotkey] Failed to register hotkey id=\(id.id), status=\(status)")
+        let status = RegisterEventHotKey(UInt32(keyCode), carbonMods, hotKeyID, GetEventDispatcherTarget(), 0, &hotKeyRef)
+        guard status == noErr, let hotKeyRef else {
+            print("[HotkeyManager] Failed to register hotkey id=\(id), status=\(status)")
+            return
         }
+        
+        hotKeyRefs.append(hotKeyRef)
+        installEventHandlerIfNeeded()
+    }
+
+    private func installEventHandlerIfNeeded() {
+        guard eventHandlerRef == nil else { return }
+        
+        var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        let callback: EventHandlerProcPtr = { _, eventRef, _ in
+            guard let eventRef else { return noErr }
+            
+            var hotKeyID = EventHotKeyID()
+            let status = GetEventParameter(
+                eventRef,
+                EventParamName(kEventParamDirectObject),
+                EventParamType(typeEventHotKeyID),
+                nil,
+                MemoryLayout<EventHotKeyID>.size,
+                nil,
+                &hotKeyID
+            )
+            
+            guard status == noErr else { return status }
+            
+            Task { @MainActor in
+                guard let appDelegate = NSApp.delegate as? AppDelegate else { return }
+                switch hotKeyID.id {
+                case 1:
+                    appDelegate.showClipboardPanelFromHotkey()
+                case 2:
+                    appDelegate.startScreenshot()
+                default:
+                    break
+                }
+            }
+            
+            return noErr
+        }
+        
+        let status = InstallEventHandler(GetEventDispatcherTarget(), callback, 1, &eventType, nil, &eventHandlerRef)
+        if status != noErr {
+            print("[HotkeyManager] Failed to install event handler: \(status)")
+        }
+    }
+
+    private func carbonModifierFlags(from flags: NSEvent.ModifierFlags) -> UInt32 {
+        var carbonFlags: UInt32 = 0
+        if flags.contains(.command) { carbonFlags |= UInt32(cmdKey) }
+        if flags.contains(.option) { carbonFlags |= UInt32(optionKey) }
+        if flags.contains(.control) { carbonFlags |= UInt32(controlKey) }
+        if flags.contains(.shift) { carbonFlags |= UInt32(shiftKey) }
+        return carbonFlags
     }
 }

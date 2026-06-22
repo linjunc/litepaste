@@ -4,7 +4,6 @@
 //
 
 import Foundation
-import Combine
 import SwiftUI
 import AppKit
 
@@ -16,14 +15,6 @@ final class AppSettings: ObservableObject {
     
     // MARK: - Hotkey Settings
     
-    @Published var screenshotKeyCode: Int {
-        didSet { defaults.set(screenshotKeyCode, forKey: Keys.screenshotKeyCode) }
-    }
-    
-    @Published var screenshotModifiers: Int {
-        didSet { defaults.set(screenshotModifiers, forKey: Keys.screenshotModifiers) }
-    }
-    
     @Published var clipboardKeyCode: Int {
         didSet { defaults.set(clipboardKeyCode, forKey: Keys.clipboardKeyCode) }
     }
@@ -32,18 +23,12 @@ final class AppSettings: ObservableObject {
         didSet { defaults.set(clipboardModifiers, forKey: Keys.clipboardModifiers) }
     }
     
-    // MARK: - Annotation Settings
-    
-    @Published var annotationColor: String {
-        didSet { defaults.set(annotationColor, forKey: Keys.annotationColor) }
+    @Published var screenshotKeyCode: Int {
+        didSet { defaults.set(screenshotKeyCode, forKey: Keys.screenshotKeyCode) }
     }
     
-    @Published var lineWidth: Double {
-        didSet { defaults.set(lineWidth, forKey: Keys.lineWidth) }
-    }
-    
-    @Published var fontSize: Double {
-        didSet { defaults.set(fontSize, forKey: Keys.fontSize) }
+    @Published var screenshotModifiers: Int {
+        didSet { defaults.set(screenshotModifiers, forKey: Keys.screenshotModifiers) }
     }
     
     // MARK: - Clipboard Settings
@@ -56,33 +41,16 @@ final class AppSettings: ObservableObject {
         didSet { defaults.set(launchAtLogin, forKey: Keys.launchAtLogin) }
     }
     
-    // MARK: - Export Settings
-    
-    @Published var enableShadow: Bool {
-        didSet { defaults.set(enableShadow, forKey: Keys.enableShadow) }
+    @Published var pasteDirectly: Bool {
+        didSet { defaults.set(pasteDirectly, forKey: Keys.pasteDirectly) }
     }
     
-    @Published var cornerRadius: Double {
-        didSet { defaults.set(cornerRadius, forKey: Keys.cornerRadius) }
+    @Published var showImagePreview: Bool {
+        didSet { defaults.set(showImagePreview, forKey: Keys.showImagePreview) }
     }
     
-    // MARK: - Annotation Colors
-    
-    static let annotationColors: [(String, Color)] = [
-        ("红", .red),
-        ("橙", .orange),
-        ("黄", .yellow),
-        ("绿", .green),
-        ("青", .mint),
-        ("蓝", .blue),
-        ("紫", .purple),
-        ("白", .white),
-        ("黑", .black),
-    ]
-    
-    var currentAnnotationColor: NSColor {
-        let color = Self.annotationColors.first { $0.0 == annotationColor }?.1 ?? .red
-        return NSColor(color)
+    @Published var addRoundedCorners: Bool {
+        didSet { defaults.set(addRoundedCorners, forKey: Keys.addRoundedCorners) }
     }
     
     // MARK: - Init
@@ -90,34 +58,47 @@ final class AppSettings: ObservableObject {
     private init() {
         let d = UserDefaults.standard
         
-        // Hotkeys: default ⌘⇧A for screenshot, ⌘⇧V for clipboard
-        self.screenshotKeyCode = d.object(forKey: Keys.screenshotKeyCode) as? Int ?? 0  // A key
-        self.screenshotModifiers = d.object(forKey: Keys.screenshotModifiers) as? Int ?? 0x60000  // cmd+shift
-        self.clipboardKeyCode = d.object(forKey: Keys.clipboardKeyCode) as? Int ?? 9   // V key
-        self.clipboardModifiers = d.object(forKey: Keys.clipboardModifiers) as? Int ?? 0x60000
+        let defaultMods = Int(NSEvent.ModifierFlags.command.union(.shift).rawValue)
         
-        self.annotationColor = d.string(forKey: Keys.annotationColor) ?? "红"
-        self.lineWidth = d.object(forKey: Keys.lineWidth) as? Double ?? 3.0
-        self.fontSize = d.object(forKey: Keys.fontSize) as? Double ?? 18.0
+        var clipboardMods = d.object(forKey: Keys.clipboardModifiers) as? Int ?? defaultMods
+        clipboardMods = Self.migrateCarbonMods(clipboardMods)
+        
+        let defaultScreenshotMods = Int(NSEvent.ModifierFlags.command.union(.shift).rawValue)
+        var screenshotMods = d.object(forKey: Keys.screenshotModifiers) as? Int ?? defaultScreenshotMods
+        screenshotMods = Self.migrateCarbonMods(screenshotMods)
+        
+        self.clipboardKeyCode = d.object(forKey: Keys.clipboardKeyCode) as? Int ?? 9   // V key
+        self.clipboardModifiers = clipboardMods
+        
+        self.screenshotKeyCode = d.object(forKey: Keys.screenshotKeyCode) as? Int ?? 1   // S key
+        self.screenshotModifiers = screenshotMods
         
         self.maxHistoryCount = d.object(forKey: Keys.maxHistoryCount) as? Int ?? 500
         self.launchAtLogin = d.bool(forKey: Keys.launchAtLogin)
-        
-        self.enableShadow = d.object(forKey: Keys.enableShadow) as? Bool ?? true
-        self.cornerRadius = d.object(forKey: Keys.cornerRadius) as? Double ?? 8.0
+        self.pasteDirectly = d.object(forKey: Keys.pasteDirectly) as? Bool ?? true
+        self.showImagePreview = d.object(forKey: Keys.showImagePreview) as? Bool ?? true
+        self.addRoundedCorners = d.object(forKey: Keys.addRoundedCorners) as? Bool ?? true
     }
     
     private enum Keys {
-        static let screenshotKeyCode = "screenshotKeyCode"
-        static let screenshotModifiers = "screenshotModifiers"
         static let clipboardKeyCode = "clipboardKeyCode"
         static let clipboardModifiers = "clipboardModifiers"
-        static let annotationColor = "annotationColor"
-        static let lineWidth = "lineWidth"
-        static let fontSize = "fontSize"
+        static let screenshotKeyCode = "screenshotKeyCode"
+        static let screenshotModifiers = "screenshotModifiers"
         static let maxHistoryCount = "maxHistoryCount"
         static let launchAtLogin = "launchAtLogin"
-        static let enableShadow = "enableShadow"
-        static let cornerRadius = "cornerRadius"
+        static let pasteDirectly = "pasteDirectly"
+        static let showImagePreview = "showImagePreview"
+        static let addRoundedCorners = "addRoundedCorners"
+    }
+    
+    private static func migrateCarbonMods(_ raw: Int) -> Int {
+        if raw & 0xF00000 != 0 { return raw }
+        var flags = NSEvent.ModifierFlags()
+        if raw & 0x0100 != 0 { flags.insert(.command) }
+        if raw & 0x0200 != 0 { flags.insert(.shift) }
+        if raw & 0x0800 != 0 { flags.insert(.option) }
+        if raw & 0x1000 != 0 { flags.insert(.control) }
+        return Int(flags.rawValue)
     }
 }
